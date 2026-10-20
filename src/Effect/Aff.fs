@@ -11,6 +11,66 @@ let rec _unwrapException (e: Exception) =
 type AffState = { Token: CancellationToken; KillError: Exception option ref; Supervisor: CancellationTokenSource option }
 type AffFn = AffState -> Async<obj>
 
+// Dedicated work-queue scheduler. A bounded set of workers executes fiber
+// continuations; a suspended fiber releases its worker because its continuation
+// is posted back to the same context. This avoids both the 100k-thread flood and
+// the parent-holds-a-slot deadlock of a plain task semaphore.
+type private FiberSchedulerContext(workerCount: int) =
+    inherit SynchronizationContext()
+    let queue = new System.Collections.Concurrent.BlockingCollection<SendOrPostCallback * obj>()
+    do
+        for _ in 1 .. workerCount do
+            let thread = new Thread(ThreadStart(fun () ->
+                while true do
+                    let callback, state = queue.Take()
+                    try
+                        callback.Invoke(state)
+                    with _ ->
+                        ()))
+            thread.IsBackground <- true
+            thread.Start()
+
+    override this.Post(callback, state) =
+        queue.Add((callback, state))
+
+    member this.Start(work: Async<unit>) =
+        this.Post(SendOrPostCallback(fun _ ->
+            let previous = SynchronizationContext.Current
+            SynchronizationContext.SetSynchronizationContext(this)
+            try
+                Async.StartWithContinuations(
+                    work,
+                    (fun () -> ()),
+                    (fun _ -> ()),
+                    (fun _ -> ()),
+                    CancellationToken.None)
+            finally
+                SynchronizationContext.SetSynchronizationContext(previous)
+        ), null)
+
+    member this.StartChildTask(work: Async<'T>) : System.Threading.Tasks.Task<'T> =
+        let tcs = System.Threading.Tasks.TaskCompletionSource<'T>(
+            System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+        this.Post(SendOrPostCallback(fun _ ->
+            let previous = SynchronizationContext.Current
+            SynchronizationContext.SetSynchronizationContext(this)
+            try
+                Async.StartWithContinuations(
+                    work,
+                    (fun result -> tcs.TrySetResult(result) |> ignore),
+                    (fun ex -> tcs.TrySetException(ex) |> ignore),
+                    (fun _ -> tcs.TrySetCanceled() |> ignore),
+                    CancellationToken.None)
+            finally
+                SynchronizationContext.SetSynchronizationContext(previous)
+        ), null)
+        tcs.Task
+
+module private FiberScheduler =
+    let scheduler = new FiberSchedulerContext(max 4 Environment.ProcessorCount)
+    let schedule (work: Async<unit>) = scheduler.Start(work)
+    let startChildTask (work: Async<'T>) : System.Threading.Tasks.Task<'T> = scheduler.StartChildTask(work)
+
 type NativeFiber(aff: AffFn) =
     let tcs = new System.Threading.Tasks.TaskCompletionSource<Result<obj, Exception>>()
     let cts = new CancellationTokenSource()
@@ -28,26 +88,26 @@ type NativeFiber(aff: AffFn) =
             if not started then
                 started <- true
                 Sharpurs_Prelude.SharpursRuntime.EventLoopAdd(1)
-                Async.StartWithContinuations(
-                    aff { Token = cts.Token; KillError = killError; Supervisor = None },
-                    (fun res -> 
-                        tcs.TrySetResult(Ok res) |> ignore
+                // Start on the bounded fiber scheduler. A worker executes the
+                // fiber's synchronous prefix and yields when the workflow
+                // suspends; queued fibers remain independent.
+                FiberScheduler.schedule(async {
+                    try
+                        try
+                            let! res = aff { Token = cts.Token; KillError = killError; Supervisor = None }
+                            tcs.TrySetResult(Ok res) |> ignore
+                        with
+                        | :? OperationCanceledException as ex ->
+                            if System.Environment.GetEnvironmentVariable("SHARPURS_AFF_DEBUG") = "1" then
+                                System.Console.Error.WriteLine("Unhandled Aff cancellation: " + ex.ToString())
+                            tcs.TrySetResult(Error (new Exception("Cancelled", _unwrapException ex))) |> ignore
+                        | ex ->
+                            if System.Environment.GetEnvironmentVariable("SHARPURS_AFF_DEBUG") = "1" then
+                                System.Console.Error.WriteLine("Unhandled Aff error: " + ex.ToString())
+                            tcs.TrySetResult(Error (_unwrapException ex)) |> ignore
+                    finally
                         Sharpurs_Prelude.SharpursRuntime.EventLoopDone()
-                    ),
-                    (fun ex -> 
-                        if System.Environment.GetEnvironmentVariable("SHARPURS_AFF_DEBUG") = "1" then
-                            System.Console.Error.WriteLine("Unhandled Aff error: " + ex.ToString())
-                        tcs.TrySetResult(Error (_unwrapException ex)) |> ignore
-                        Sharpurs_Prelude.SharpursRuntime.EventLoopDone()
-                    ),
-                    (fun ex -> 
-                        if System.Environment.GetEnvironmentVariable("SHARPURS_AFF_DEBUG") = "1" then
-                            System.Console.Error.WriteLine("Unhandled Aff cancellation: " + ex.ToString())
-                        tcs.TrySetResult(Error (new Exception("Cancelled", _unwrapException ex))) |> ignore
-                        Sharpurs_Prelude.SharpursRuntime.EventLoopDone()
-                    ),
-                    CancellationToken.None
-                )
+                })
         )
         
     member this.WaitAsync() = Async.AwaitTask tcs.Task
@@ -348,13 +408,32 @@ let _parAffApply = fun (aff1Val: obj) -> fun (aff2Val: obj) ->
     box (fun (ctx: AffState) -> async {
         let aff1 = aff1Val :?> AffFn
         let aff2 = aff2Val :?> AffFn
-        
-        let! child1 = Async.StartChild(aff1 ctx)
-        let! child2 = Async.StartChild(aff2 ctx)
-        let! res1 = child1
-        let! res2 = child2
-        
-        return _applyFn res1 res2
+
+        let cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.Token)
+        let childCtx = { ctx with Token = cts.Token }
+        let t1 = FiberScheduler.startChildTask (aff1 childCtx)
+        let t2 = FiberScheduler.startChildTask (aff2 childCtx)
+
+        let! first = System.Threading.Tasks.Task.WhenAny(t1, t2) |> Async.AwaitTask
+        if first.IsFaulted || first.IsCanceled then
+            cts.Cancel()
+            try
+                let! _ = System.Threading.Tasks.Task.WhenAll(t1, t2) |> Async.AwaitTask
+                ()
+            with _ ->
+                ()
+            if first.IsCanceled then
+                return raise (new OperationCanceledException())
+            else
+                return raise (_unwrapException first.Exception)
+        else
+            try
+                let! res1 = Async.AwaitTask(t1)
+                let! res2 = Async.AwaitTask(t2)
+                return _applyFn res1 res2
+            with ex ->
+                cts.Cancel()
+                return raise ex
     })
 
 let _parAffAlt = fun (aff1Val: obj) -> fun (aff2Val: obj) ->

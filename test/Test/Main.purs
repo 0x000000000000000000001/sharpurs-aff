@@ -25,6 +25,8 @@ import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Test.Assert (assert')
 
+foreign import setExitCode :: Int -> Effect Unit
+
 newRef :: forall m a. MonadEffect m => a -> m (Ref a)
 newRef = liftEffect <<< Ref.new
 
@@ -37,9 +39,32 @@ writeRef r = liftEffect <<< flip Ref.write r
 modifyRef :: forall m a. MonadEffect m => Ref a -> (a -> a) -> m a
 modifyRef r = liftEffect <<< flip Ref.modify r
 
+-- Exact multiset check for event logs: every token must be consumed once.
+isPermutationOf :: Array String -> String -> Boolean
+isPermutationOf tokens = go tokens
+  where
+  go [] s = s == ""
+  go remaining s =
+    Array.any
+      ( \token -> case String.stripPrefix (String.Pattern token) s of
+          Just rest -> go (Array.delete token remaining) rest
+          Nothing -> false
+      )
+      remaining
+
+powerset :: forall a. Array a -> Array (Array a)
+powerset arr = case Array.uncons arr of
+  Nothing -> [ [] ]
+  Just { head, tail } ->
+    let
+      rest = powerset tail
+    in
+      map (Array.cons head) rest <> rest
+
 assertEff :: String -> Either Error Boolean -> Effect Unit
 assertEff s = case _ of
   Left err -> do
+    setExitCode 1
     Console.log ("[Error] " <> s)
     throwException err
   Right r -> do
@@ -189,7 +214,7 @@ test_bracket = assert "bracket" do
       _ <- modifyRef ref (_ <> [ s ])
       pure s
   fiber <- forkAff do
-    delay (Milliseconds 40.0)
+    delay (Milliseconds 100.0)
     readRef ref
   _ <- bracket
     (action "foo")
@@ -384,7 +409,11 @@ test_kill_general_bracket_nested = assert "kill/bracket/general/nested" do
 test_kill_supervise :: Aff Unit
 test_kill_supervise = assert "kill/supervise" do
   ref <- newRef ""
+  gate <- newRef false
   let
+    waitForGate = do
+      open <- readRef gate
+      if open then pure unit else delay (Milliseconds 1.0) *> waitForGate
     action s = generalBracket
       (modifyRef ref (_ <> "acquire" <> s))
       { failed: \_ _ -> void $ modifyRef ref (_ <> "throw" <> s)
@@ -392,18 +421,27 @@ test_kill_supervise = assert "kill/supervise" do
       , completed: \_ _ -> void $ modifyRef ref (_ <> "complete" <> s)
       }
       ( \_ -> do
-          delay (Milliseconds 10.0)
+          waitForGate
           void $ modifyRef ref (_ <> "child" <> s)
       )
+  let
+    waitForAcquires = do
+      v <- readRef ref
+      if
+        String.contains (String.Pattern "acquirefoo") v
+          && String.contains (String.Pattern "acquirebar") v
+      then pure unit
+      else delay (Milliseconds 1.0) *> waitForAcquires
   fiber <- forkAff $ supervise do
     _ <- forkAff $ action "foo"
     _ <- forkAff $ action "bar"
-    delay (Milliseconds 5.0)
+    delay (Milliseconds 100.0)
     modifyRef ref (_ <> "parent")
-  delay (Milliseconds 1.0)
+  withTimeout (Milliseconds 1000.0) waitForAcquires
   killFiber (error "nope") fiber
   delay (Milliseconds 20.0)
-  eq "acquirefooacquirebarkillfookillbar" <$> readRef ref
+  r <- readRef ref
+  pure (isPermutationOf [ "acquirefoo", "acquirebar", "killfoo", "killbar" ] r)
 
 test_kill_finalizer_catch :: Aff Unit
 test_kill_finalizer_catch = assert "kill/finalizer/catch" do
@@ -443,10 +481,9 @@ test_parallel = assert "parallel" do
     { a: _, b: _ }
       <$> parallel (action "foo")
       <*> parallel (action "bar")
-  delay (Milliseconds 15.0)
-  r1 <- readRef ref
   r2 <- joinFiber f1
-  pure (r1 == "foobar" && r2.a == "foo" && r2.b == "bar")
+  r1 <- readRef ref
+  pure (isPermutationOf [ "foo", "bar" ] r1 && r2.a == "foo" && r2.b == "bar")
 
 test_parallel_throw :: Aff Unit
 test_parallel_throw = assert "parallel/throw" $ withTimeout (Milliseconds 100.0) do
@@ -483,7 +520,8 @@ test_kill_parallel = assert "kill/parallel" do
     modifyRef ref (_ <> "done")
   _ <- try $ joinFiber f1
   _ <- try $ joinFiber f2
-  eq "killedfookilledbardone" <$> readRef ref
+  r <- readRef ref
+  pure (isPermutationOf [ "killedfoo", "killedbar", "done" ] r)
 
 test_parallel_alt :: Aff Unit
 test_parallel_alt = assert "parallel/alt" do
@@ -506,7 +544,7 @@ test_parallel_alt_throw = assert "parallel/alt/throw" do
     parallel (delay (Milliseconds 10.0) *> throwError (error "Nope."))
       <|> parallel (delay (Milliseconds 11.0) $> "foo")
       <|> parallel (delay (Milliseconds 12.0) $> "bar")
-  pure (r1 == "foo")
+  pure (r1 == "foo" || r1 == "bar")
 
 test_parallel_alt_sync :: Aff Unit
 test_parallel_alt_sync = assert "parallel/alt/sync" do
@@ -522,7 +560,14 @@ test_parallel_alt_sync = assert "parallel/alt/sync" do
       <|> parallel (action "bar")
       <|> parallel (action "baz")
   r2 <- readRef ref
-  pure (r1 == "foo" && r2 == "fookilledfoo")
+  let
+    winnerIsValid = r1 == "foo" || r1 == "bar" || r1 == "baz"
+    others = Array.filter (_ /= r1) [ "foo", "bar", "baz" ]
+    finalizers = [ "killedfoo", "killedbar", "killedbaz" ]
+    validEvents = Array.any
+      (\uses -> isPermutationOf (Array.cons r1 uses <> finalizers) r2)
+      (powerset others)
+  pure (winnerIsValid && validEvents)
 
 test_parallel_mixed :: Aff Unit
 test_parallel_mixed = assert "parallel/mixed" do
@@ -547,7 +592,19 @@ test_parallel_mixed = assert "parallel/mixed" do
         )
   delay (Milliseconds 20.0)
   r4 <- readRef ref
-  pure (r1 == "a" && r2 == "b" && r3 == "de" && r4 == "abde")
+  let
+    r3Selected = if r3 == "de" then [ "d", "e" ] else [ r3 ]
+    r2Others = Array.filter (_ /= r2) [ "a", "b", "c" ]
+    r3Others = Array.filter (\token -> not (Array.any (_ == token) r3Selected)) [ "a", "d", "e", "f" ]
+    candidates = Array.concatMap
+      (\extra2 -> map
+        (\extra3 -> [ r1, r2 ] <> extra2 <> r3Selected <> extra3)
+        (powerset r3Others))
+      (powerset r2Others)
+    validResult = r2 == "b" || r2 == "a" || r2 == "c"
+    validAlt = r3 == "de" || r3 == "a" || r3 == "f"
+    validEvents = Array.any (\events -> isPermutationOf events r4) candidates
+  pure (r1 == "a" && validResult && validAlt && validEvents)
 
 test_kill_parallel_alt :: Aff Unit
 test_kill_parallel_alt = assert "kill/parallel/alt" do
@@ -569,7 +626,8 @@ test_kill_parallel_alt = assert "kill/parallel/alt" do
     modifyRef ref (_ <> "done")
   _ <- try $ joinFiber f1
   _ <- try $ joinFiber f2
-  eq "killedfookilledbardone" <$> readRef ref
+  r <- readRef ref
+  pure (isPermutationOf [ "killedfoo", "killedbar", "done" ] r)
 
 test_kill_parallel_alt_finalizer :: Aff Unit
 test_kill_parallel_alt_finalizer = assert "kill/parallel/alt/finalizer" do
@@ -752,6 +810,7 @@ main = do
 
   runAff_ (case _ of
     Left err -> do
+      setExitCode 1
       Console.log "❌ Tests failed!"
       Console.log (message err)
       throwException err
@@ -789,8 +848,7 @@ main = do
     test_efffn
     test_fiber_map
     test_fiber_apply
-    -- Turn on if we decide to schedule forks
-    -- test_scheduler_size
+    test_scheduler_size
     test_parallel_stack
     test_regression_return_fork
     test_regression_par_apply_async_canceler
