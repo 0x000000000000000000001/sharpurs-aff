@@ -267,7 +267,6 @@ let _makeAffImpl = fun (buildVal: obj) ->
         let reg = ctx.Token.Register(fun () ->
             let actualEx = defaultArg ctx.KillError.Value (new Exception("Cancelled"))
             let cancelAffObj = _applyFn canceler (box actualEx)
-            printfn "cancelAffObj type: %s" (cancelAffObj.GetType().FullName)
             let cancelAff = cancelAffObj |> unbox<AffFn>
             let emptyCtx = { Token = CancellationToken.None; KillError = ref None; Supervisor = None }
             let t = Async.StartAsTask(cancelAff emptyCtx, cancellationToken = CancellationToken.None)
